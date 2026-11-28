@@ -330,13 +330,86 @@ export function parseBskyUrl(url: string): { handle: string, rkey: string } | nu
   }
 }
 
+/**
+ * Parse a Bluesky list web URL and extract the owner handle/DID and rkey.
+ */
+export function parseBskyListUrl(url: string): { handle: string; rkey: string } | null {
+  try {
+    const cleanUrl = url.trim().replace(/^@/, '');
+    const regex = /https?:\/\/bsky\.app\/profile\/([^\/]+)\/lists\/([^\/\?#]+)/;
+    const match = cleanUrl.match(regex);
+    if (!match) return null;
+    return {
+      handle: match[1],
+      rkey: match[2],
+    };
+  } catch {
+    return null;
+  }
+}
+
 const AT_POST_URI_RE = /^at:\/\/(did:[a-z0-9]+:[A-Za-z0-9._:%-]+)\/app\.bsky\.feed\.post\/([A-Za-z0-9._~-]+)$/;
+const AT_LIST_URI_RE = /^at:\/\/(did:[a-z0-9]+:[A-Za-z0-9._:%-]+)\/app\.bsky\.graph\.list\/([A-Za-z0-9._~-]+)$/;
+const AT_LISTITEM_URI_RE = /^at:\/\/(did:[a-z0-9]+:[A-Za-z0-9._:%-]+)\/app\.bsky\.graph\.listitem\/([A-Za-z0-9._~-]+)$/;
 
 /**
  * Check whether a string is a valid AT URI for a Bluesky post (supports did:plc:, did:web:, etc.)
  */
 export function isValidPostAtUri(uri: string): boolean {
   return AT_POST_URI_RE.test(uri.trim());
+}
+
+/**
+ * Check whether a string is a valid AT URI for a Bluesky list (`app.bsky.graph.list`).
+ */
+export function isValidListAtUri(uri: string): boolean {
+  return AT_LIST_URI_RE.test(uri.trim());
+}
+
+/**
+ * Check whether a string is a valid AT URI for a Bluesky listitem (`app.bsky.graph.listitem`).
+ */
+export function isValidListItemAtUri(uri: string): boolean {
+  return AT_LISTITEM_URI_RE.test(uri.trim());
+}
+
+async function resolveActorToDid(
+  actorRaw: string,
+  agent: Agent,
+  handleCache?: Map<string, string>
+): Promise<string | null> {
+  const actor = cleanHandle(actorRaw);
+  if (!actor) return null;
+  if (actor.startsWith('did:')) {
+    return /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/.test(actor) ? actor : null;
+  }
+  const cacheKey = actor.toLowerCase();
+  if (handleCache?.has(cacheKey)) {
+    return handleCache.get(cacheKey) ?? null;
+  }
+  if (typeof (agent as any).resolveHandle === 'function') {
+    try {
+      const resolveResponse = await agent.resolveHandle({ handle: actor });
+      if (resolveResponse?.success && resolveResponse.data?.did) {
+        handleCache?.set(cacheKey, resolveResponse.data.did);
+        return resolveResponse.data.did;
+      }
+    } catch {
+      // Fall through to getProfile if available
+    }
+  }
+  if (typeof (agent as any).getProfile === 'function') {
+    try {
+      const profileRes = await agent.getProfile({ actor });
+      if (profileRes?.success && profileRes.data?.did) {
+        handleCache?.set(cacheKey, profileRes.data.did);
+        return profileRes.data.did;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -354,28 +427,35 @@ export async function convertBskyUrlToAtUri(
   try {
     const parsed = parseBskyUrl(url);
     if (!parsed) return null;
-
-    const actor = cleanHandle(parsed.handle);
-    let did: string | undefined;
-
-    if (actor.startsWith('did:')) {
-      did = actor;
-    } else if (handleCache?.has(actor.toLowerCase())) {
-      did = handleCache.get(actor.toLowerCase());
-    } else {
-      const resolveResponse = await agent.resolveHandle({ handle: actor });
-      if (!resolveResponse.success || !resolveResponse.data?.did) {
-        return null;
-      }
-      did = resolveResponse.data.did;
-      handleCache?.set(actor.toLowerCase(), did);
-    }
-
+    const did = await resolveActorToDid(parsed.handle, agent, handleCache);
     if (!did) return null;
     return `at://${did}/app.bsky.feed.post/${parsed.rkey}`;
   } catch {
     return null;
   }
+}
+
+/**
+ * Normalize either an AT list URI or a Bluesky `/lists/` web URL into an AT list URI.
+ */
+export async function normalizeListUri(
+  input: string,
+  agent: Agent,
+  handleCache?: Map<string, string>
+): Promise<string | null> {
+  if (!input) return null;
+  const trimmed = input.trim().replace(/^@/, '');
+  if (isValidListAtUri(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    const parsed = parseBskyListUrl(trimmed);
+    if (!parsed) return null;
+    const did = await resolveActorToDid(parsed.handle, agent, handleCache);
+    if (!did) return null;
+    return `at://${did}/app.bsky.graph.list/${parsed.rkey}`;
+  }
+  return null;
 }
 
 /**
@@ -466,4 +546,235 @@ export function extractFirstUrl(text: string): string | null {
   const urlRegex = /https?:\/\/[^\s<>"{}|\\^`\[\]]+/gi;
   const match = text.match(urlRegex);
   return match ? match[0] : null;
+}
+
+export interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
+/**
+ * Parse EXIF orientation (1..8) from a JPEG APP1 segment payload (starting after segment length).
+ */
+function parseJpegExifOrientation(segData: Buffer): number | null {
+  // Must begin with "Exif\0\0" followed by at least an 8-byte TIFF header
+  if (segData.length < 14) return null;
+  if (
+    segData[0] !== 0x45 ||
+    segData[1] !== 0x78 ||
+    segData[2] !== 0x69 ||
+    segData[3] !== 0x66 ||
+    segData[4] !== 0x00 ||
+    segData[5] !== 0x00
+  ) {
+    return null;
+  }
+
+  const tiffStart = 6;
+  const isLittleEndian = segData[tiffStart] === 0x49 && segData[tiffStart + 1] === 0x49;
+  const isBigEndian = segData[tiffStart] === 0x4d && segData[tiffStart + 1] === 0x4d;
+  if (!isLittleEndian && !isBigEndian) return null;
+
+  const readU16 = (pos: number) =>
+    isLittleEndian ? segData.readUInt16LE(pos) : segData.readUInt16BE(pos);
+  const readU32 = (pos: number) =>
+    isLittleEndian ? segData.readUInt32LE(pos) : segData.readUInt32BE(pos);
+
+  if (readU16(tiffStart + 2) !== 42) return null;
+  const ifd0Rel = readU32(tiffStart + 4);
+  const ifd0 = tiffStart + ifd0Rel;
+  if (ifd0 < tiffStart || ifd0 + 2 > segData.length) return null;
+
+  const entryCount = readU16(ifd0);
+  for (let i = 0; i < entryCount; i++) {
+    const entryPos = ifd0 + 2 + i * 12;
+    if (entryPos + 12 > segData.length) break;
+    const tag = readU16(entryPos);
+    if (tag === 0x0112) {
+      const fieldType = readU16(entryPos + 2);
+      const count = readU32(entryPos + 4);
+      if (fieldType === 3 && count === 1) {
+        const orientation = readU16(entryPos + 8);
+        if (orientation >= 1 && orientation <= 8) {
+          return orientation;
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse pixel dimensions (width, height) from raw PNG, JPEG (including EXIF orientation),
+ * GIF, or WebP (VP8 / VP8L / VP8X) bytes without external dependencies.
+ * Returns null if the format is unrecognized or truncated/malformed.
+ */
+export function parseImageDimensions(bytes: Uint8Array | Buffer): ImageDimensions | null {
+  const buf = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  if (buf.length < 10) return null;
+
+  // 1. PNG: 8-byte signature + IHDR chunk
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a &&
+    buf.toString('ascii', 12, 16) === 'IHDR'
+  ) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  // 2. GIF: GIF87a or GIF89a
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+    const sig = buf.toString('ascii', 0, 6);
+    if (sig === 'GIF87a' || sig === 'GIF89a') {
+      const width = buf.readUInt16LE(6);
+      const height = buf.readUInt16LE(8);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+  }
+
+  // 3. WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+  if (
+    buf.length >= 16 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    const chunkType = buf.toString('ascii', 12, 16);
+    if (chunkType === 'VP8 ' && buf.length >= 30) {
+      // Lossy VP8 bitstream keyframe start code 0x9D 0x01 0x2A at bytes 23..25
+      if (
+        (buf[20] & 0x01) === 0 &&
+        buf[23] === 0x9d &&
+        buf[24] === 0x01 &&
+        buf[25] === 0x2a
+      ) {
+        const width = buf.readUInt16LE(26) & 0x3fff;
+        const height = buf.readUInt16LE(28) & 0x3fff;
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      return null;
+    }
+    if (chunkType === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >>> 14) & 0x3fff) + 1;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunkType === 'VP8X' && buf.length >= 30) {
+      const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    return null;
+  }
+
+  // 4. JPEG: 0xFF 0xD8 + marker walk (EXIF orientation + SOF in any order before SOS)
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    let orientation = 1;
+    let rawWidth = 0;
+    let rawHeight = 0;
+    while (offset < buf.length) {
+      if (buf[offset] !== 0xff) {
+        break;
+      }
+      while (offset < buf.length && buf[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= buf.length) break;
+      const marker = buf[offset];
+      offset += 1;
+
+      // Standalone markers without payload length
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        continue;
+      }
+      // EOI (0xD9) or SOS (0xDA) — stop before entropy-coded image stream
+      if (marker === 0xd9 || marker === 0xda) {
+        break;
+      }
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) break;
+
+      if (marker === 0xe1 && segLen >= 16) {
+        const parsedOri = parseJpegExifOrientation(buf.subarray(offset + 2, offset + segLen));
+        if (parsedOri !== null) {
+          orientation = parsedOri;
+        }
+      }
+
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7 && rawWidth === 0 && rawHeight === 0) {
+        rawHeight = buf.readUInt16BE(offset + 3);
+        rawWidth = buf.readUInt16BE(offset + 5);
+      }
+
+      offset += segLen;
+    }
+    if (rawWidth > 0 && rawHeight > 0) {
+      const swapped = orientation >= 5 && orientation <= 8;
+      return swapped ? { width: rawHeight, height: rawWidth } : { width: rawWidth, height: rawHeight };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Sniff raster image MIME type from magic bytes when recognizable, falling back to extension.
+ */
+export function detectImageMimeType(filePath: string, bytes?: Uint8Array | Buffer): string {
+  if (bytes && bytes.length >= 12) {
+    const buf = Buffer.isBuffer(bytes)
+      ? bytes
+      : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    const gifSig = buf.toString('ascii', 0, 6);
+    if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
+      return 'image/gif';
+    }
+    if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+      return 'image/webp';
+    }
+  }
+
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  return 'image/jpeg';
 }
