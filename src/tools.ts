@@ -13,8 +13,15 @@ import {
   convertBskyUrlToAtUri,
   isValidPostAtUri,
   normalizePostUri,
+  parseBskyListUrl,
+  isValidListAtUri,
+  isValidListItemAtUri,
+  normalizeListUri,
   resolvePdsEndpoint,
   extractFirstUrl,
+  ImageDimensions,
+  parseImageDimensions,
+  detectImageMimeType,
   mcpErrorResponse,
   mcpSuccessResponse,
 } from './utils.js';
@@ -73,6 +80,123 @@ async function resolvePostTarget(
   return { error: `Could not resolve post information for: ${normalized}` };
 }
 
+/**
+ * Resolve a Bluesky list URI or web URL (`at://.../app.bsky.graph.list/...` or `/lists/<rkey>`)
+ * to its canonical AT URI and current record CID for `app.bsky.embed.record` embeds.
+ */
+async function resolveListTarget(
+  agent: Agent,
+  uriOrUrl: string,
+  handleCache?: Map<string, string>
+): Promise<{ uri: string; cid: string } | { error: string }> {
+  const normalized = await normalizeListUri(uriOrUrl, agent, handleCache);
+  if (!normalized) {
+    return {
+      error: `Invalid Bluesky list URI or URL: "${uriOrUrl}". Expected at://did:.../app.bsky.graph.list/... or https://bsky.app/profile/.../lists/...`,
+    };
+  }
+
+  const [repo, collection, rkey] = normalized.replace(/^at:\/\//, '').split('/');
+  const getRecordFn = (agent as any)?.com?.atproto?.repo?.getRecord;
+  if (typeof getRecordFn === 'function') {
+    try {
+      const res = await getRecordFn.call((agent as any).com.atproto.repo, {
+        repo,
+        collection,
+        rkey,
+      });
+      if (res?.data?.cid) {
+        return { uri: res.data.uri || normalized, cid: res.data.cid };
+      }
+    } catch {
+      // Fall back to AppView graph.getList (e.g. federated list or stubbed test agent)
+    }
+  }
+
+  if (typeof agent.app?.bsky?.graph?.getList === 'function') {
+    try {
+      const res = await agent.app.bsky.graph.getList({ list: normalized, limit: 1 });
+      if (res?.success && res.data?.list?.cid) {
+        return { uri: res.data.list.uri || normalized, cid: res.data.list.cid };
+      }
+    } catch {
+      // Fall through to structured not-found error
+    }
+  }
+
+  return { error: `List not found (it may have been deleted): ${normalized}` };
+}
+
+const STRICT_BCP47_REGEXP =
+  /^((?<grandfathered>(en-GB-oed|i-ami|i-bnn|i-default|i-enochian|i-hak|i-klingon|i-lux|i-mingo|i-navajo|i-pwn|i-tao|i-tay|i-tsu|sgn-BE-FR|sgn-BE-NL|sgn-CH-DE)|(art-lojban|cel-gaulish|no-bok|no-nyn|zh-guoyu|zh-hakka|zh-min|zh-min-nan|zh-xiang))|((?<language>[A-Za-z]{2,3}(-(?<extlang>[A-Za-z]{3}(-[A-Za-z]{3}){0,2}))?)(-(?<script>[A-Za-z]{4}))?(-(?<region>[A-Za-z]{2}|[0-9]{3}))?(-(?<variant>[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*(-(?<extension>[0-9A-WY-Za-wy-z](-[A-Za-z0-9]{2,8})+))*(-(?<privateUseA>x(-[A-Za-z0-9]{1,8})+))?)|(?<privateUseB>x(-[A-Za-z0-9]{1,8})+))$/;
+
+function formatBcp47Case(tag: string): string {
+  const parts = tag.split('-');
+  let afterSingleton = false;
+  return parts
+    .map((sub, idx) => {
+      if (idx === 0) {
+        afterSingleton = sub.length === 1;
+        return sub.toLowerCase();
+      }
+      if (afterSingleton) {
+        return sub.toLowerCase();
+      }
+      if (sub.length === 1) {
+        afterSingleton = true;
+        return sub.toLowerCase();
+      }
+      if (sub.length === 4 && /^[A-Za-z]{4}$/.test(sub)) {
+        return sub[0].toUpperCase() + sub.slice(1).toLowerCase();
+      }
+      if (sub.length === 2 && /^[A-Za-z]{2}$/.test(sub)) {
+        return sub.toUpperCase();
+      }
+      return sub.toLowerCase();
+    })
+    .join('-');
+}
+
+function normalizeAndValidateLangs(
+  rawLangs: string[] | undefined,
+  labelPrefix: string
+): { langs?: string[] } | { error: string } {
+  if (rawLangs === undefined) {
+    return { langs: ['en'] };
+  }
+  if (rawLangs.length === 0) {
+    return { langs: undefined };
+  }
+  if (rawLangs.length > 3) {
+    return {
+      error: `${labelPrefix} specifies ${rawLangs.length} language tags; Bluesky allows at most 3 langs per post.`,
+    };
+  }
+
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const rawTag of rawLangs) {
+    if (typeof rawTag !== 'string' || rawTag.length === 0 || rawTag !== rawTag.trim()) {
+      return {
+        error: `${labelPrefix} has invalid BCP-47 language tag ${JSON.stringify(rawTag)}. Expected codes like "en", "es", or "pt-BR" (or pass [] to omit).`,
+      };
+    }
+    const formatted = formatBcp47Case(rawTag);
+    if (!STRICT_BCP47_REGEXP.test(formatted)) {
+      return {
+        error: `${labelPrefix} has invalid BCP-47 language tag ${JSON.stringify(rawTag)}. Expected codes like "en", "es", or "pt-BR" (or pass [] to omit).`,
+      };
+    }
+    const key = formatted.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      normalized.push(formatted);
+    }
+  }
+
+  return { langs: normalized.length > 0 ? normalized : undefined };
+}
+
 interface PostDraftInput {
   text: string;
   quoteUri?: string;
@@ -80,6 +204,7 @@ interface PostDraftInput {
   imageAlts?: string[];
   previewUrl?: string;
   embedPreview?: boolean;
+  langs?: string[];
 }
 
 interface PreparedPostDraft {
@@ -92,11 +217,13 @@ interface PreparedPostDraft {
   imageAlts: string[];
   previewUrl?: string;
   embedPreview: boolean;
+  langs?: string[];
 }
 
 /**
- * Validate a single post's text (300 graphemes / 3000 UTF-8 bytes), image paths (<= 4 and exist on disk),
- * and quote target (fail-closed if quoteUri is provided) BEFORE uploading blobs or publishing records.
+ * Validate a single post's text (300 graphemes / 3000 UTF-8 bytes), language tags (<= 3 valid BCP-47 tags),
+ * image paths (<= 4 and exist on disk), and quote target (fail-closed if quoteUri is provided) BEFORE
+ * uploading blobs or publishing records.
  */
 async function validateAndPreparePostDraft(
   agent: Agent,
@@ -104,6 +231,11 @@ async function validateAndPreparePostDraft(
   handleCache?: Map<string, string>,
   labelPrefix: string = 'Post'
 ): Promise<{ draft: PreparedPostDraft } | { error: string }> {
+  const langsCheck = normalizeAndValidateLangs(input.langs, labelPrefix);
+  if ('error' in langsCheck) {
+    return langsCheck;
+  }
+
   const rt = new RichText({ text: input.text });
   await rt.detectFacets(agent);
 
@@ -133,25 +265,46 @@ async function validateAndPreparePostDraft(
 
   let resolvedQuoteUri: string | null = null;
   let resolvedQuoteCid: string | null = null;
+  const embedPreview = input.embedPreview ?? true;
 
   if (input.quoteUri && input.quoteUri.trim()) {
-    const quoteTarget = await resolvePostTarget(agent, input.quoteUri, handleCache);
+    const rawQuote = input.quoteUri.trim();
+    const isListTarget = rawQuote.includes('/lists/') || rawQuote.includes('/app.bsky.graph.list/');
+    const quoteTarget = isListTarget
+      ? await resolveListTarget(agent, rawQuote, handleCache)
+      : await resolvePostTarget(agent, rawQuote, handleCache);
     if ('error' in quoteTarget) {
       return { error: `${labelPrefix} quoteUri failed: ${quoteTarget.error}` };
     }
     resolvedQuoteUri = quoteTarget.uri;
     resolvedQuoteCid = quoteTarget.cid;
-  } else if (
-    input.previewUrl &&
-    input.previewUrl.includes('bsky.app/profile/') &&
-    input.previewUrl.includes('/post/')
-  ) {
-    const quoteTarget = await resolvePostTarget(agent, input.previewUrl, handleCache);
-    if ('error' in quoteTarget) {
-      return { error: `${labelPrefix} previewUrl Bluesky post lookup failed: ${quoteTarget.error}` };
+  } else {
+    const candidatePreviewUrl =
+      input.previewUrl ||
+      (embedPreview && imagePaths.length === 0 ? extractFirstUrl(rt.text) ?? undefined : undefined);
+
+    if (
+      input.previewUrl &&
+      input.previewUrl.includes('bsky.app/profile/') &&
+      input.previewUrl.includes('/post/')
+    ) {
+      const quoteTarget = await resolvePostTarget(agent, input.previewUrl, handleCache);
+      if ('error' in quoteTarget) {
+        return { error: `${labelPrefix} previewUrl Bluesky post lookup failed: ${quoteTarget.error}` };
+      }
+      resolvedQuoteUri = quoteTarget.uri;
+      resolvedQuoteCid = quoteTarget.cid;
+    } else if (candidatePreviewUrl && parseBskyListUrl(candidatePreviewUrl)) {
+      const listTarget = await resolveListTarget(agent, candidatePreviewUrl, handleCache);
+      if ('error' in listTarget) {
+        if (input.previewUrl) {
+          return { error: `${labelPrefix} previewUrl Bluesky list lookup failed: ${listTarget.error}` };
+        }
+      } else {
+        resolvedQuoteUri = listTarget.uri;
+        resolvedQuoteCid = listTarget.cid;
+      }
     }
-    resolvedQuoteUri = quoteTarget.uri;
-    resolvedQuoteCid = quoteTarget.cid;
   }
 
   return {
@@ -164,7 +317,8 @@ async function validateAndPreparePostDraft(
       imagePaths,
       imageAlts: input.imageAlts ?? [],
       previewUrl: input.previewUrl,
-      embedPreview: input.embedPreview ?? true,
+      embedPreview,
+      langs: langsCheck.langs,
     },
   };
 }
@@ -180,12 +334,16 @@ async function publishPreparedPostDraft(
   uri: string;
   cid: string;
   embedSummary: string;
+  uploadedAspectRatios: Array<ImageDimensions | null>;
 }> {
   const record: any = {
     text: draft.text,
     createdAt: new Date().toISOString(),
   };
 
+  if (draft.langs && draft.langs.length > 0) {
+    record.langs = draft.langs;
+  }
   if (draft.facets) {
     record.facets = draft.facets;
   }
@@ -194,26 +352,37 @@ async function publishPreparedPostDraft(
   }
 
   let imagesEmbed: any = null;
+  const uploadedAspectRatios: Array<ImageDimensions | null> = [];
   if (draft.imagePaths.length > 0) {
     const uploadedImages = [];
     for (let i = 0; i < draft.imagePaths.length; i++) {
       const imgPath = draft.imagePaths[i];
-      const mimeType = getMimeType(imgPath);
       const imageBytes = await fs.promises.readFile(imgPath);
+      const mimeType = detectImageMimeType(imgPath, imageBytes);
+      const aspectRatio = parseImageDimensions(imageBytes);
       const uploadRes = await agent.uploadBlob(imageBytes, { encoding: mimeType });
       if (!uploadRes.success) {
         throw new Error(`Failed to upload image blob: ${imgPath}`);
       }
-      uploadedImages.push({
+      const imageEntry: any = {
         image: uploadRes.data.blob,
         alt: draft.imageAlts[i] || '',
-      });
+      };
+      if (aspectRatio) {
+        imageEntry.aspectRatio = aspectRatio;
+      }
+      uploadedImages.push(imageEntry);
+      uploadedAspectRatios.push(aspectRatio);
     }
     imagesEmbed = {
       $type: 'app.bsky.embed.images',
       images: uploadedImages,
     };
   }
+
+  const dimsSummary = uploadedAspectRatios.some((d) => d !== null)
+    ? `: ${uploadedAspectRatios.map((d) => (d ? `${d.width}x${d.height}` : 'unknown')).join(', ')}`
+    : '';
 
   let embedSummary = 'none';
   if (draft.resolvedQuoteUri && draft.resolvedQuoteCid && imagesEmbed) {
@@ -228,7 +397,7 @@ async function publishPreparedPostDraft(
       },
       media: imagesEmbed,
     };
-    embedSummary = `recordWithMedia (quote ${draft.resolvedQuoteUri} + ${draft.imagePaths.length} image(s))`;
+    embedSummary = `recordWithMedia (quote ${draft.resolvedQuoteUri} + ${draft.imagePaths.length} image(s)${dimsSummary})`;
   } else if (draft.resolvedQuoteUri && draft.resolvedQuoteCid) {
     record.embed = {
       $type: 'app.bsky.embed.record',
@@ -240,7 +409,7 @@ async function publishPreparedPostDraft(
     embedSummary = `record (quote ${draft.resolvedQuoteUri})`;
   } else if (imagesEmbed) {
     record.embed = imagesEmbed;
-    embedSummary = `images (${draft.imagePaths.length})`;
+    embedSummary = `images (${draft.imagePaths.length}${dimsSummary})`;
   } else if (draft.embedPreview) {
     const urlToPreview = draft.previewUrl || extractFirstUrl(draft.text);
     if (urlToPreview) {
@@ -271,6 +440,7 @@ async function publishPreparedPostDraft(
     uri: response.uri,
     cid: response.cid,
     embedSummary,
+    uploadedAspectRatios,
   };
 }
 
@@ -283,7 +453,8 @@ async function verifyPublishedPostRecord(
   agent: Agent,
   uri: string,
   draft: PreparedPostDraft,
-  replyRefs?: { parent: { uri: string; cid: string }; root: { uri: string; cid: string } }
+  replyRefs?: { parent: { uri: string; cid: string }; root: { uri: string; cid: string } },
+  expectedAspectRatios?: Array<ImageDimensions | null>
 ): Promise<{ verified: boolean; detail: string }> {
   const getRecordFn = (agent as any)?.com?.atproto?.repo?.getRecord;
   if (typeof getRecordFn !== 'function') {
@@ -319,9 +490,12 @@ async function verifyPublishedPostRecord(
   }
 
   const actualEmbedType = val.embed?.$type;
+  let actualImagesList: any[] | undefined;
   if (draft.resolvedQuoteUri && draft.imagePaths.length > 0) {
     const actualQuote = val.embed?.record?.record?.uri;
-    const actualImages = val.embed?.media?.images?.length ?? 0;
+    const imgs: any[] = Array.isArray(val.embed?.media?.images) ? val.embed.media.images : [];
+    actualImagesList = imgs;
+    const actualImages = imgs.length;
     if (
       actualEmbedType !== 'app.bsky.embed.recordWithMedia' ||
       actualQuote !== draft.resolvedQuoteUri ||
@@ -339,7 +513,9 @@ async function verifyPublishedPostRecord(
       );
     }
   } else if (draft.imagePaths.length > 0) {
-    const actualImages = val.embed?.images?.length ?? 0;
+    const imgs: any[] = Array.isArray(val.embed?.images) ? val.embed.images : [];
+    actualImagesList = imgs;
+    const actualImages = imgs.length;
     if (actualEmbedType !== 'app.bsky.embed.images' || actualImages !== draft.imagePaths.length) {
       throw new Error(
         `Post-flight embed mismatch on ${uri}: expected images(${draft.imagePaths.length}), got type=${actualEmbedType ?? 'none'} images=${actualImages}`
@@ -347,26 +523,42 @@ async function verifyPublishedPostRecord(
     }
   }
 
-  return { verified: true, detail: 'PDS record verified' };
-}
-
-function getMimeType(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  switch (ext) {
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.webp':
-      return 'image/webp';
-    case '.gif':
-      return 'image/gif';
-    case '.svg':
-      return 'image/svg+xml';
-    default:
-      return 'image/jpeg';
+  if (actualImagesList && expectedAspectRatios && expectedAspectRatios.length === draft.imagePaths.length) {
+    for (let i = 0; i < expectedAspectRatios.length; i++) {
+      const exp = expectedAspectRatios[i];
+      if (!exp) continue;
+      const actualRatio = actualImagesList[i]?.aspectRatio;
+      if (actualRatio?.width !== exp.width || actualRatio?.height !== exp.height) {
+        const gotDesc =
+          actualRatio && typeof actualRatio.width === 'number' && typeof actualRatio.height === 'number'
+            ? `${actualRatio.width}x${actualRatio.height}`
+            : 'none';
+        throw new Error(
+          `Post-flight embed aspectRatio mismatch on ${uri} image #${i + 1}: expected ${exp.width}x${exp.height}, got ${gotDesc}`
+        );
+      }
+    }
   }
+
+  const expectedLangs = draft.langs && draft.langs.length > 0 ? draft.langs : undefined;
+  const actualLangs = Array.isArray(val.langs) && val.langs.length > 0 ? val.langs : undefined;
+  if (expectedLangs) {
+    if (
+      !actualLangs ||
+      actualLangs.length !== expectedLangs.length ||
+      !expectedLangs.every((lang, idx) => actualLangs[idx] === lang)
+    ) {
+      throw new Error(
+        `Post-flight langs mismatch on ${uri}: expected langs=${JSON.stringify(expectedLangs)}, got ${JSON.stringify(val.langs ?? null)}`
+      );
+    }
+  } else if (actualLangs) {
+    throw new Error(
+      `Post-flight langs mismatch on ${uri}: expected langs omitted, got ${JSON.stringify(val.langs)}`
+    );
+  }
+
+  return { verified: true, detail: 'PDS record verified' };
 }
 
 export type AgentProvider = () => Agent | null;
@@ -622,6 +814,22 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
     'get-list-posts': {
       title: 'Get List Posts',
       annotations: { readOnlyHint: true },
+    },
+    'create-list': {
+      title: 'Create List',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    'add-list-items': {
+      title: 'Add List Items',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    'remove-list-items': {
+      title: 'Remove List Items',
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    'delete-list': {
+      title: 'Delete List',
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
     'get-user-posts': {
       title: 'Get User Posts',
@@ -1085,8 +1293,9 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
       imageAlts: z.array(z.string()).optional().describe("Optional alt text descriptions for the attached images"),
       previewUrl: z.string().url().optional().describe("Optional URL to generate preview card for. If not provided, uses first external URL detected in text."),
       embedPreview: z.boolean().optional().default(true).describe("Whether to fetch and attach a link preview card if no quote post or images are attached. Defaults to true."),
+      langs: z.array(z.string()).optional().describe("Optional BCP-47 language tags for the post (up to 3, e.g. ['en'] or ['es', 'en']). Defaults to ['en']; pass [] to omit."),
     },
-    async ({ text, replyTo, quoteUri, imagePaths, imageAlts, previewUrl, embedPreview = true }) => {
+    async ({ text, replyTo, quoteUri, imagePaths, imageAlts, previewUrl, embedPreview = true, langs }) => {
       const agent = getAgent();
       if (!agent) {
         return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
@@ -1112,7 +1321,7 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
 
         const prepared = await validateAndPreparePostDraft(
           agent,
-          { text, quoteUri, imagePaths, imageAlts, previewUrl, embedPreview },
+          { text, quoteUri, imagePaths, imageAlts, previewUrl, embedPreview, langs },
           handleCache,
           "Post"
         );
@@ -1123,7 +1332,13 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
         const published = await publishPreparedPostDraft(agent, prepared.draft, replyRefs);
         let verificationDetail = 'skipped';
         try {
-          const check = await verifyPublishedPostRecord(agent, published.uri, prepared.draft, replyRefs);
+          const check = await verifyPublishedPostRecord(
+            agent,
+            published.uri,
+            prepared.draft,
+            replyRefs,
+            published.uploadedAspectRatios
+          );
           verificationDetail = check.detail;
         } catch (verifyErr) {
           let rollbackStatus = 'rollback unavailable';
@@ -1143,6 +1358,10 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
         const rkey = published.uri.split('/').pop();
         const actor = agent.did || published.uri.split('/')[2];
         const webUrl = `https://bsky.app/profile/${actor}/post/${rkey}`;
+        const langsSummary =
+          prepared.draft.langs && prepared.draft.langs.length > 0
+            ? prepared.draft.langs.join(', ')
+            : 'none';
 
         const lines = [
           `Post created successfully!`,
@@ -1150,6 +1369,7 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
           `CID: ${published.cid}`,
           `URL: ${webUrl}`,
           `Graphemes: ${prepared.draft.graphemeLength}/300`,
+          `Langs: ${langsSummary}`,
           `Embed: ${published.embedSummary}`,
           `Post-Flight: ${verificationDetail}`,
         ];
@@ -1167,7 +1387,7 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
 
   registerTool(
     "create-thread",
-    "Publish a multi-post Bluesky thread with atomic pre-flight validation, post-flight PDS record verification (reply parent/root & embeds), and automatic rollback on failure. Validates EVERY post's 300-grapheme limit, image file paths (<= 4 per post), and quoteUri targets BEFORE publishing post #1.",
+    "Publish a multi-post Bluesky thread with atomic pre-flight validation, post-flight PDS record verification (reply parent/root, langs & embeds), and automatic rollback on failure. Validates EVERY post's 300-grapheme limit, BCP-47 language tags (<= 3 per post, defaults to ['en']), image file paths (<= 4 per post), and quoteUri targets BEFORE publishing post #1.",
     {
       posts: z.array(
         z.object({
@@ -1177,12 +1397,14 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
           imageAlts: z.array(z.string()).optional().describe("Optional alt texts matching imagePaths"),
           previewUrl: z.string().url().optional().describe("Optional external URL for link card preview"),
           embedPreview: z.boolean().optional().default(true).describe("Whether to attach external link preview card when no quote or images are present"),
+          langs: z.array(z.string()).optional().describe("Optional BCP-47 language tags for this post (up to 3, e.g. ['es', 'en']). Overrides thread-level langs; pass [] to omit."),
         })
       ).min(1).max(50).describe("Ordered array of posts in the thread (post #1 is the root unless replyTo is provided)"),
       replyTo: z.string().optional().describe("Optional AT URI or web URL of an existing post to attach this thread under as a reply chain"),
+      langs: z.array(z.string()).optional().describe("Optional default BCP-47 language tags applied to posts in this thread unless overridden per post (up to 3, e.g. ['en']). Defaults to ['en']; pass [] to omit."),
       rollbackOnFailure: z.boolean().optional().default(true).describe("If publishing or post-flight verification fails mid-thread, automatically delete already-published posts from this call in reverse order. Defaults to true."),
     },
-    async ({ posts, replyTo, rollbackOnFailure = true }) => {
+    async ({ posts, replyTo, langs, rollbackOnFailure = true }) => {
       const agent = getAgent();
       if (!agent) {
         return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
@@ -1209,7 +1431,13 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
         // Phase 1: Validate all drafts BEFORE publishing anything
         const preparedDrafts: PreparedPostDraft[] = [];
         for (let i = 0; i < posts.length; i++) {
-          const res = await validateAndPreparePostDraft(agent, posts[i], handleCache, `Post #${i + 1}`);
+          const effectiveLangs = posts[i].langs !== undefined ? posts[i].langs : langs;
+          const res = await validateAndPreparePostDraft(
+            agent,
+            { ...posts[i], langs: effectiveLangs },
+            handleCache,
+            `Post #${i + 1}`
+          );
           if ('error' in res) {
             return mcpErrorResponse(`Pre-flight validation failed (0 posts published): ${res.error}`);
           }
@@ -1223,6 +1451,7 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
           cid: string;
           url: string;
           graphemes: number;
+          langsSummary: string;
           embedSummary: string;
           verified: boolean;
         }> = [];
@@ -1238,19 +1467,28 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
             const pub = await publishPreparedPostDraft(agent, draft, replyRefs);
             const rkey = pub.uri.split('/').pop();
             const actor = agent.did || pub.uri.split('/')[2];
+            const langsSummary =
+              draft.langs && draft.langs.length > 0 ? draft.langs.join(', ') : 'none';
             const item = {
               index: i + 1,
               uri: pub.uri,
               cid: pub.cid,
               url: `https://bsky.app/profile/${actor}/post/${rkey}`,
               graphemes: draft.graphemeLength,
+              langsSummary,
               embedSummary: pub.embedSummary,
               verified: false,
             };
             // Record immediately so rollback cleans it up if post-flight verification throws
             publishedItems.push(item);
 
-            const check = await verifyPublishedPostRecord(agent, pub.uri, draft, replyRefs);
+            const check = await verifyPublishedPostRecord(
+              agent,
+              pub.uri,
+              draft,
+              replyRefs,
+              pub.uploadedAspectRatios
+            );
             item.verified = check.verified;
 
             if (!initialRoot) {
@@ -1301,7 +1539,7 @@ export function registerTools(server: any, getAgent: AgentProvider): void {
         const manifest = publishedItems
           .map(
             (p) =>
-              `#${p.index} (${p.graphemes}/300 graphemes, embed: ${p.embedSummary})\n  URI: ${p.uri}\n  CID: ${p.cid}\n  URL: ${p.url}`
+              `#${p.index} (${p.graphemes}/300 graphemes, langs: ${p.langsSummary}, embed: ${p.embedSummary})\n  URI: ${p.uri}\n  CID: ${p.cid}\n  URL: ${p.url}`
           )
           .join('\n');
 
@@ -3498,6 +3736,512 @@ Status: ${statusStr} | Unread: ${unreadStr} | Muted: ${mutedStr}${lastMsgStr}
         return mcpSuccessResponse(`Deleted message ${messageId} for yourself in conversation ${targetConvoId}.`);
       } catch (error) {
         return mcpErrorResponse(`Error deleting DM message: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  );
+
+  const APPLY_WRITES_CHUNK_SIZE = 200;
+  const VALID_DID_RE = /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/;
+
+  async function resolveAndDedupeSubjects(
+    agent: Agent,
+    subjects: string[],
+    handleCache: Map<string, string>
+  ): Promise<{ dids: string[] } | { error: string }> {
+    const dids: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of subjects) {
+      const cleaned = cleanHandle(raw.trim());
+      if (!cleaned) {
+        return { error: "Subject handle or DID cannot be empty." };
+      }
+      let did: string;
+      if (cleaned.startsWith('did:')) {
+        if (!VALID_DID_RE.test(cleaned)) {
+          return { error: `Invalid DID format: "${raw}"` };
+        }
+        did = cleaned;
+      } else {
+        const key = cleaned.toLowerCase();
+        const cached = handleCache.get(key);
+        if (cached) {
+          did = cached;
+        } else {
+          try {
+            did = await resolveUserDid(agent, cleaned);
+            handleCache.set(key, did);
+          } catch (err) {
+            return {
+              error: `Failed to resolve subject "${raw}": ${err instanceof Error ? err.message : String(err)}`,
+            };
+          }
+        }
+      }
+      if (!seen.has(did)) {
+        seen.add(did);
+        dids.push(did);
+      }
+    }
+    return { dids };
+  }
+
+  async function applyWritesInChunks(
+    agent: Agent,
+    repo: string,
+    writes: any[]
+  ): Promise<number> {
+    if (writes.length === 0) return 0;
+    const applyWritesFn = (agent as any)?.com?.atproto?.repo?.applyWrites;
+    if (typeof applyWritesFn !== 'function') {
+      throw new Error('com.atproto.repo.applyWrites is not available on this ATProto agent.');
+    }
+    let batches = 0;
+    for (let i = 0; i < writes.length; i += APPLY_WRITES_CHUNK_SIZE) {
+      const chunk = writes.slice(i, i + APPLY_WRITES_CHUNK_SIZE);
+      const res = await applyWritesFn.call((agent as any).com.atproto.repo, {
+        repo,
+        writes: chunk,
+      });
+      if (res && res.success === false) {
+        throw new Error(`applyWrites batch ${batches + 1} returned success=false`);
+      }
+      batches += 1;
+    }
+    return batches;
+  }
+
+  async function collectListItemRecords(
+    agent: Agent,
+    repo: string,
+    listUri: string
+  ): Promise<Array<{ uri: string; rkey: string; subject: string }>> {
+    const listRecordsFn = (agent as any)?.com?.atproto?.repo?.listRecords;
+    if (typeof listRecordsFn !== 'function') {
+      return [];
+    }
+    const items: Array<{ uri: string; rkey: string; subject: string }> = [];
+    let cursor: string | undefined;
+    while (true) {
+      const res = await listRecordsFn.call((agent as any).com.atproto.repo, {
+        repo,
+        collection: 'app.bsky.graph.listitem',
+        limit: 100,
+        cursor,
+      });
+      if (!res?.success || !Array.isArray(res.data?.records)) {
+        break;
+      }
+      for (const rec of res.data.records) {
+        const val = rec?.value as { list?: unknown; subject?: unknown } | undefined;
+        if (val?.list === listUri && typeof val.subject === 'string' && typeof rec.uri === 'string') {
+          const rkey = rec.uri.split('/')[4];
+          if (rkey) {
+            items.push({ uri: rec.uri, rkey, subject: val.subject });
+          }
+        }
+      }
+      cursor = res.data.cursor;
+      if (!cursor || res.data.records.length === 0) {
+        break;
+      }
+    }
+    return items;
+  }
+
+  async function resolveOwnerSegment(agent: Agent, did: string): Promise<string> {
+    if (typeof (agent as any).getProfile === 'function') {
+      try {
+        const res = await agent.getProfile({ actor: did });
+        if (res?.success && res.data?.handle) {
+          return res.data.handle;
+        }
+      } catch {
+        // Fall back to DID
+      }
+    }
+    return did;
+  }
+
+  async function resolveOwnedListRef(
+    agent: Agent,
+    listInput: string,
+    handleCache: Map<string, string>
+  ): Promise<{ uri: string; repo: string; rkey: string } | { error: string }> {
+    if (!agent.did) {
+      return { error: "Not authenticated." };
+    }
+    const normalized = await normalizeListUri(listInput, agent, handleCache);
+    if (!normalized) {
+      return {
+        error: `Invalid list URI or URL: "${listInput}". Expected at://did:.../app.bsky.graph.list/<rkey> or https://bsky.app/profile/.../lists/<rkey>.`,
+      };
+    }
+    const [, , repo, collection, rkey] = normalized.split('/');
+    if (repo !== agent.did) {
+      return {
+        error: `List "${normalized}" belongs to ${repo}, not the authenticated user (${agent.did}).`,
+      };
+    }
+    if (collection !== 'app.bsky.graph.list' || !rkey) {
+      return { error: `Invalid list URI: ${normalized}` };
+    }
+    return { uri: normalized, repo, rkey };
+  }
+
+  registerTool(
+    "create-list",
+    "Create a Bluesky moderation, curated, or reference list (app.bsky.graph.list) and optionally batch-add initial subjects via chunked com.atproto.repo.applyWrites commits (200 writes per batch).",
+    {
+      name: z.string().min(1).describe("Display name for the list (1-64 bytes/graphemes)"),
+      purpose: z
+        .enum(["modlist", "curatelist", "referencelist"])
+        .default("modlist")
+        .describe("List purpose: 'modlist' (moderation mute/block list, default), 'curatelist', or 'referencelist'"),
+      description: z
+        .string()
+        .optional()
+        .describe("Optional description (<= 300 graphemes / 3000 UTF-8 bytes; URLs and @mentions are auto-faceted)"),
+      subjects: z
+        .array(z.string().min(1))
+        .max(1000)
+        .optional()
+        .describe("Optional initial handles or DIDs to add immediately (supports did:plc:, did:web:, or @handles; auto-deduplicated)"),
+    },
+    async ({ name, purpose = "modlist", description, subjects }) => {
+      const agent = getAgent();
+      if (!agent) {
+        return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
+      }
+      if (!agent.did) {
+        return mcpErrorResponse("Not authenticated.");
+      }
+
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        return mcpErrorResponse("List name cannot be empty or whitespace.");
+      }
+      const nameRt = new RichText({ text: trimmedName });
+      const nameBytes = Buffer.byteLength(trimmedName, 'utf8');
+      if (nameBytes > 64 || nameRt.graphemeLength > 64) {
+        return mcpErrorResponse(
+          `List name exceeds ATProto's 64-byte/grapheme limit (${nameRt.graphemeLength} graphemes, ${nameBytes} bytes).`
+        );
+      }
+
+      let descText: string | undefined;
+      let descFacets: any[] | undefined;
+      if (description && description.trim()) {
+        const descRt = new RichText({ text: description.trim() });
+        await descRt.detectFacets(agent);
+        const descBytes = Buffer.byteLength(descRt.text, 'utf8');
+        if (descRt.graphemeLength > 300 || descBytes > 3000) {
+          return mcpErrorResponse(
+            `List description exceeds Bluesky's 300-grapheme / 3000-byte limit (${descRt.graphemeLength} graphemes, ${descBytes} bytes).`
+          );
+        }
+        descText = descRt.text;
+        if (descRt.facets && descRt.facets.length > 0) {
+          descFacets = descRt.facets;
+        }
+      }
+
+      const handleCache = new Map<string, string>();
+      let uniqueDids: string[] = [];
+      if (subjects && subjects.length > 0) {
+        const resolved = await resolveAndDedupeSubjects(agent, subjects, handleCache);
+        if ('error' in resolved) {
+          return mcpErrorResponse(resolved.error);
+        }
+        uniqueDids = resolved.dids;
+      }
+
+      try {
+        const createdAt = new Date().toISOString();
+        const record: Record<string, unknown> = {
+          $type: 'app.bsky.graph.list',
+          purpose: `app.bsky.graph.defs#${purpose}`,
+          name: trimmedName,
+          createdAt,
+        };
+        if (descText) {
+          record.description = descText;
+        }
+        if (descFacets) {
+          record.descriptionFacets = descFacets;
+        }
+
+        const createRes = await (agent as any).com.atproto.repo.createRecord({
+          repo: agent.did,
+          collection: 'app.bsky.graph.list',
+          record,
+        });
+        if (createRes?.success === false || !createRes?.data?.uri) {
+          return mcpErrorResponse("Failed to create list record.");
+        }
+
+        const listUri: string = createRes.data.uri;
+        const listCid: string = createRes.data.cid ?? '';
+        const rkey = listUri.split('/')[4] ?? '';
+
+        let batches = 0;
+        if (uniqueDids.length > 0) {
+          const itemTimestamp = new Date().toISOString();
+          const writes = uniqueDids.map((did) => ({
+            $type: 'com.atproto.repo.applyWrites#create',
+            collection: 'app.bsky.graph.listitem',
+            value: {
+              $type: 'app.bsky.graph.listitem',
+              subject: did,
+              list: listUri,
+              createdAt: itemTimestamp,
+            },
+          }));
+          batches = await applyWritesInChunks(agent, agent.did, writes);
+        }
+
+        const owner = await resolveOwnerSegment(agent, agent.did);
+        const listUrl = `https://bsky.app/profile/${owner}/lists/${rkey}`;
+        return mcpSuccessResponse(
+          `Created ${purpose} "${trimmedName}" (${uniqueDids.length} initial item(s) across ${batches} batch(es)).\n` +
+            `AT URI: ${listUri}\n` +
+            (listCid ? `CID: ${listCid}\n` : '') +
+            `URL: ${listUrl}`
+        );
+      } catch (error) {
+        return mcpErrorResponse(`Error creating list: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  );
+
+  registerTool(
+    "add-list-items",
+    "Add one or more accounts (handles or DIDs) to one of your Bluesky lists using chunked com.atproto.repo.applyWrites commits (200 items per commit), optionally skipping accounts already on the list.",
+    {
+      list: z.string().min(1).describe("AT URI (at://did:.../app.bsky.graph.list/rkey) or Bluesky web URL of YOUR list"),
+      subjects: z.array(z.string().min(1)).min(1).max(1000).describe("Handles or DIDs to add (supports did:plc:, did:web:, or @handles)"),
+      skipExisting: z.boolean().default(true).describe("Skip DIDs already present in your PDS listitem records for this list (default: true)"),
+    },
+    async ({ list, subjects, skipExisting = true }) => {
+      const agent = getAgent();
+      if (!agent) {
+        return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
+      }
+
+      const handleCache = new Map<string, string>();
+      const owned = await resolveOwnedListRef(agent, list, handleCache);
+      if ('error' in owned) {
+        return mcpErrorResponse(owned.error);
+      }
+
+      const getRecordFn = (agent as any)?.com?.atproto?.repo?.getRecord;
+      if (typeof getRecordFn === 'function') {
+        try {
+          const recRes = await getRecordFn.call((agent as any).com.atproto.repo, {
+            repo: owned.repo,
+            collection: 'app.bsky.graph.list',
+            rkey: owned.rkey,
+          });
+          if (recRes && recRes.success === false) {
+            return mcpErrorResponse(`List not found: ${owned.uri}`);
+          }
+        } catch (err) {
+          return mcpErrorResponse(`List not found (${owned.uri}): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      const resolved = await resolveAndDedupeSubjects(agent, subjects, handleCache);
+      if ('error' in resolved) {
+        return mcpErrorResponse(resolved.error);
+      }
+
+      try {
+        let existingDids = new Set<string>();
+        if (skipExisting) {
+          const existing = await collectListItemRecords(agent, owned.repo, owned.uri);
+          existingDids = new Set(existing.map((r) => r.subject));
+        }
+
+        const toAdd = resolved.dids.filter((did) => !existingDids.has(did));
+        const skippedCount = resolved.dids.length - toAdd.length;
+        const createdAt = new Date().toISOString();
+        const writes = toAdd.map((did) => ({
+          $type: 'com.atproto.repo.applyWrites#create',
+          collection: 'app.bsky.graph.listitem',
+          value: {
+            $type: 'app.bsky.graph.listitem',
+            subject: did,
+            list: owned.uri,
+            createdAt,
+          },
+        }));
+
+        const batches = await applyWritesInChunks(agent, owned.repo, writes);
+        return mcpSuccessResponse(
+          `Added ${toAdd.length} item(s) to ${owned.uri} in ${batches} batch(es)` +
+            (skippedCount > 0 ? ` (skipped ${skippedCount} already-listed DID(s))` : '') +
+            `.`
+        );
+      } catch (error) {
+        return mcpErrorResponse(`Error adding list items: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  );
+
+  registerTool(
+    "remove-list-items",
+    "Remove accounts from one of your Bluesky lists either by specifying `list` + `subjects` (handles/DIDs) or directly by `itemUris` (at://.../app.bsky.graph.listitem/<rkey>).",
+    {
+      list: z.string().optional().describe("AT URI or web URL of YOUR list (required with `subjects`, mutually exclusive with `itemUris`)"),
+      subjects: z.array(z.string().min(1)).min(1).max(1000).optional().describe("Handles or DIDs to remove from `list`"),
+      itemUris: z.array(z.string().min(1)).min(1).max(1000).optional().describe("Direct app.bsky.graph.listitem AT URIs to delete"),
+    },
+    async ({ list, subjects, itemUris }) => {
+      const agent = getAgent();
+      if (!agent) {
+        return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
+      }
+      if (!agent.did) {
+        return mcpErrorResponse("Not authenticated.");
+      }
+      if (itemUris && itemUris.length > 0 && (subjects?.length || list)) {
+        return mcpErrorResponse("Provide either `itemUris` OR (`list` + `subjects`), not both.");
+      }
+      if (!itemUris?.length && (!list || !subjects?.length)) {
+        return mcpErrorResponse("Provide either `itemUris` or both `list` and `subjects`.");
+      }
+
+      const handleCache = new Map<string, string>();
+      try {
+        const deletes: Array<{ $type: string; collection: string; rkey: string }> = [];
+        let scopeLabel = '';
+
+        if (itemUris && itemUris.length > 0) {
+          const seenRkeys = new Set<string>();
+          for (const rawUri of itemUris) {
+            const trimmed = rawUri.trim();
+            if (!isValidListItemAtUri(trimmed)) {
+              return mcpErrorResponse(`Invalid listitem AT URI: "${rawUri}". Expected at://did:.../app.bsky.graph.listitem/<rkey>.`);
+            }
+            const [, , repo, , rkey] = trimmed.split('/');
+            if (repo !== agent.did) {
+              return mcpErrorResponse(`Listitem "${trimmed}" belongs to ${repo}, not ${agent.did}.`);
+            }
+            if (!seenRkeys.has(rkey)) {
+              seenRkeys.add(rkey);
+              deletes.push({
+                $type: 'com.atproto.repo.applyWrites#delete',
+                collection: 'app.bsky.graph.listitem',
+                rkey,
+              });
+            }
+          }
+          scopeLabel = `${deletes.length} specified item URI(s)`;
+        } else {
+          const owned = await resolveOwnedListRef(agent, list!, handleCache);
+          if ('error' in owned) {
+            return mcpErrorResponse(owned.error);
+          }
+          const resolved = await resolveAndDedupeSubjects(agent, subjects!, handleCache);
+          if ('error' in resolved) {
+            return mcpErrorResponse(resolved.error);
+          }
+          const targetSet = new Set(resolved.dids);
+          const existing = await collectListItemRecords(agent, owned.repo, owned.uri);
+          for (const item of existing) {
+            if (targetSet.has(item.subject)) {
+              deletes.push({
+                $type: 'com.atproto.repo.applyWrites#delete',
+                collection: 'app.bsky.graph.listitem',
+                rkey: item.rkey,
+              });
+            }
+          }
+          scopeLabel = owned.uri;
+        }
+
+        const batches = await applyWritesInChunks(agent, agent.did, deletes);
+        return mcpSuccessResponse(
+          `Removed ${deletes.length} listitem record(s) from ${scopeLabel} in ${batches} batch(es).`
+        );
+      } catch (error) {
+        return mcpErrorResponse(`Error removing list items: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  );
+
+  registerTool(
+    "delete-list",
+    "Delete one of your Bluesky lists (app.bsky.graph.list) and optionally cascade-delete all of its app.bsky.graph.listitem membership records.",
+    {
+      list: z.string().min(1).describe("AT URI or Bluesky web URL of YOUR list to delete"),
+      deleteItems: z.boolean().default(true).describe("Also delete all app.bsky.graph.listitem records belonging to this list (default: true)"),
+    },
+    async ({ list, deleteItems = true }) => {
+      const agent = getAgent();
+      if (!agent) {
+        return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
+      }
+
+      const handleCache = new Map<string, string>();
+      const owned = await resolveOwnedListRef(agent, list, handleCache);
+      if ('error' in owned) {
+        return mcpErrorResponse(owned.error);
+      }
+
+      try {
+        let listExists = true;
+        const getRecordFn = (agent as any)?.com?.atproto?.repo?.getRecord;
+        if (typeof getRecordFn === 'function') {
+          try {
+            const recRes = await getRecordFn.call((agent as any).com.atproto.repo, {
+              repo: owned.repo,
+              collection: 'app.bsky.graph.list',
+              rkey: owned.rkey,
+            });
+            if (recRes && recRes.success === false) {
+              listExists = false;
+            }
+          } catch (err: any) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (err?.status === 400 || /not found|could not locate|RecordNotFound/i.test(msg)) {
+              listExists = false;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        const writes: Array<{ $type: string; collection: string; rkey: string }> = [];
+        let deletedItemCount = 0;
+        if (deleteItems) {
+          const items = await collectListItemRecords(agent, owned.repo, owned.uri);
+          for (const item of items) {
+            writes.push({
+              $type: 'com.atproto.repo.applyWrites#delete',
+              collection: 'app.bsky.graph.listitem',
+              rkey: item.rkey,
+            });
+          }
+          deletedItemCount = items.length;
+        }
+        if (listExists) {
+          writes.push({
+            $type: 'com.atproto.repo.applyWrites#delete',
+            collection: 'app.bsky.graph.list',
+            rkey: owned.rkey,
+          });
+        }
+
+        if (writes.length === 0) {
+          return mcpSuccessResponse(`List ${owned.uri} was already absent (0 items deleted).`);
+        }
+
+        const batches = await applyWritesInChunks(agent, owned.repo, writes);
+        return mcpSuccessResponse(
+          `${listExists ? 'Deleted' : 'Cleaned up'} list ${owned.uri} and ${deletedItemCount} listitem record(s) across ${batches} batch(es).`
+        );
+      } catch (error) {
+        return mcpErrorResponse(`Error deleting list: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   );

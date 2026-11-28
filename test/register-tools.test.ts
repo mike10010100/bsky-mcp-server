@@ -31,6 +31,10 @@ const EXPECTED_TOOLS = [
   "get-pinned-feeds",
   "get-feed-posts",
   "get-list-posts",
+  "create-list",
+  "add-list-items",
+  "remove-list-items",
+  "delete-list",
   "get-user-posts",
   "get-follows",
   "get-followers",
@@ -359,6 +363,28 @@ async function testToolAnnotations() {
     assert.ok(delDm, "delete-dm-message tool should exist");
     assert.equal(delDm.annotations?.destructiveHint, true);
     assert.equal(delDm.annotations?.idempotentHint, true);
+
+    const createList = byName.get("create-list");
+    assert.ok(createList, "create-list tool should exist");
+    assert.equal(createList.annotations?.readOnlyHint, false);
+    assert.equal(createList.annotations?.destructiveHint, false);
+    assert.equal(createList.annotations?.idempotentHint, false);
+
+    const addListItems = byName.get("add-list-items");
+    assert.ok(addListItems, "add-list-items tool should exist");
+    assert.equal(addListItems.annotations?.readOnlyHint, false);
+    assert.equal(addListItems.annotations?.destructiveHint, false);
+    assert.equal(addListItems.annotations?.idempotentHint, true);
+
+    const removeListItems = byName.get("remove-list-items");
+    assert.ok(removeListItems, "remove-list-items tool should exist");
+    assert.equal(removeListItems.annotations?.destructiveHint, true);
+    assert.equal(removeListItems.annotations?.idempotentHint, true);
+
+    const deleteList = byName.get("delete-list");
+    assert.ok(deleteList, "delete-list tool should exist");
+    assert.equal(deleteList.annotations?.destructiveHint, true);
+    assert.equal(deleteList.annotations?.idempotentHint, true);
   } finally {
     await close();
   }
@@ -546,6 +572,182 @@ async function testDmToolsFlow() {
   }
 }
 
+async function testListToolsFlow() {
+  const repoDid = "did:plc:alice";
+  const lists = new Map<string, { uri: string; cid: string; value: any }>();
+  const listItems = new Map<string, { uri: string; cid: string; value: any }>();
+  const posts = new Map<string, { uri: string; cid: string; value: any }>();
+  const batchSizes: number[] = [];
+  let seq = 0;
+  let postedRecord: any = null;
+
+  const fakeAgent = {
+    did: repoDid,
+    getProfile: async ({ actor }: { actor: string }) => {
+      if (actor === repoDid || actor === "alice.test") {
+        return { success: true, data: { did: repoDid, handle: "alice.test" } };
+      }
+      throw new Error(`Unknown profile ${actor}`);
+    },
+    resolveHandle: async ({ handle }: { handle: string }) => {
+      if (handle === "alice.test") return { success: true, data: { did: repoDid } };
+      if (handle === "spammer.test") return { success: true, data: { did: "did:plc:spam0" } };
+      throw new Error(`Handle not found: ${handle}`);
+    },
+    post: async (record: any) => {
+      postedRecord = record;
+      seq += 1;
+      const rkey = `post-${seq}`;
+      const uri = `at://${repoDid}/app.bsky.feed.post/${rkey}`;
+      const cid = `cid-post-${seq}`;
+      posts.set(rkey, { uri, cid, value: record });
+      return { uri, cid };
+    },
+    com: {
+      atproto: {
+        repo: {
+          createRecord: async ({ repo, collection, record }: any) => {
+            assert.equal(repo, repoDid);
+            seq += 1;
+            const rkey = `rkey${seq}`;
+            const uri = `at://${repo}/${collection}/${rkey}`;
+            const cid = `cid-${rkey}`;
+            if (collection === "app.bsky.graph.list") {
+              lists.set(rkey, { uri, cid, value: record });
+            }
+            return { success: true, data: { uri, cid } };
+          },
+          getRecord: async ({ repo, collection, rkey }: any) => {
+            if (repo === repoDid && collection === "app.bsky.graph.list") {
+              const found = lists.get(rkey);
+              if (!found) throw new Error("Could not locate record");
+              return { success: true, data: found };
+            }
+            if (repo === repoDid && collection === "app.bsky.feed.post") {
+              const found = posts.get(rkey);
+              if (!found) throw new Error("Could not locate record");
+              return { success: true, data: found };
+            }
+            throw new Error("Could not locate record");
+          },
+          listRecords: async ({ repo, collection, limit = 100, cursor }: any) => {
+            assert.equal(repo, repoDid);
+            if (collection !== "app.bsky.graph.listitem") {
+              return { success: true, data: { records: [] } };
+            }
+            const all = [...listItems.values()];
+            const offset = cursor ? Number(cursor) : 0;
+            const page = all.slice(offset, offset + limit);
+            const next = offset + page.length < all.length ? String(offset + page.length) : undefined;
+            return { success: true, data: { records: page, cursor: next } };
+          },
+          applyWrites: async ({ repo, writes }: any) => {
+            assert.equal(repo, repoDid);
+            assert.ok(writes.length <= 200, `applyWrites batch exceeded 200: ${writes.length}`);
+            batchSizes.push(writes.length);
+            for (const w of writes) {
+              if (w.$type === "com.atproto.repo.applyWrites#create" && w.collection === "app.bsky.graph.listitem") {
+                seq += 1;
+                const rkey = w.rkey || `item${seq}`;
+                const uri = `at://${repo}/app.bsky.graph.listitem/${rkey}`;
+                listItems.set(rkey, { uri, cid: `cid-${rkey}`, value: w.value });
+              } else if (w.$type === "com.atproto.repo.applyWrites#delete") {
+                if (w.collection === "app.bsky.graph.listitem") {
+                  listItems.delete(w.rkey);
+                } else if (w.collection === "app.bsky.graph.list") {
+                  lists.delete(w.rkey);
+                }
+              }
+            }
+            return { success: true, data: {} };
+          },
+        },
+      },
+    },
+  };
+
+  const { client, close } = await harness(() => fakeAgent as unknown as Agent);
+  try {
+    // 1. create-list with handle + did:plc + did:web
+    const createRes: any = await client.callTool({
+      name: "create-list",
+      arguments: {
+        name: "Spam Cluster",
+        purpose: "modlist",
+        description: "CSV at https://example.com/bots.csv",
+        subjects: ["@spammer.test", "did:web:aid01.aidme.site", "did:web:aid01.aidme.site"],
+      },
+    });
+    assert.equal(createRes.isError, undefined);
+    assert.equal(lists.size, 1);
+    assert.equal(listItems.size, 2);
+    const createdList = [...lists.values()][0];
+    assert.equal(createdList.value.purpose, "app.bsky.graph.defs#modlist");
+    assert.ok(Array.isArray(createdList.value.descriptionFacets), "URL in list description should be faceted");
+
+    // 2. add-list-items with >200 subjects tests 200-op chunking + skipExisting idempotency
+    const bulkDids = [
+      "did:plc:spam0", // already present via @spammer.test
+      ...Array.from({ length: 205 }, (_, i) => `did:plc:bulk${i}`),
+    ];
+    const addRes: any = await client.callTool({
+      name: "add-list-items",
+      arguments: {
+        list: createdList.uri,
+        subjects: bulkDids,
+      },
+    });
+    assert.equal(addRes.isError, undefined);
+    assert.match(addRes.content[0].text, /Added 205 item\(s\).*2 batch\(es\).*skipped 1/);
+    assert.equal(listItems.size, 207);
+    assert.deepEqual(batchSizes.slice(-2), [200, 5]);
+
+    // 3. create-post embeds a bsky.app/profile/.../lists/... URL as app.bsky.embed.record
+    const listRkey = createdList.uri.split("/")[4];
+    const postRes: any = await client.callTool({
+      name: "create-post",
+      arguments: {
+        text: `Block list: https://bsky.app/profile/alice.test/lists/${listRkey}`,
+      },
+    });
+    assert.equal(postRes.isError, undefined);
+    assert.equal(postedRecord?.embed?.$type, "app.bsky.embed.record");
+    assert.equal(postedRecord?.embed?.record?.uri, createdList.uri);
+    assert.equal(postedRecord?.embed?.record?.cid, createdList.cid);
+
+    // 4. remove-list-items removes specified subjects
+    const remRes: any = await client.callTool({
+      name: "remove-list-items",
+      arguments: {
+        list: `https://bsky.app/profile/alice.test/lists/${listRkey}`,
+        subjects: ["did:web:aid01.aidme.site", "did:plc:bulk0"],
+      },
+    });
+    assert.equal(remRes.isError, undefined);
+    assert.match(remRes.content[0].text, /Removed 2 listitem record\(s\)/);
+    assert.equal(listItems.size, 205);
+
+    // 5. Reject foreign list URI cleanly
+    const foreignRes: any = await client.callTool({
+      name: "delete-list",
+      arguments: { list: "at://did:plc:other/app.bsky.graph.list/3kabc" },
+    });
+    assert.equal(foreignRes.isError, true);
+
+    // 6. delete-list cascade-deletes all remaining 205 listitem records + list across 2 batches
+    const delListRes: any = await client.callTool({
+      name: "delete-list",
+      arguments: { list: createdList.uri },
+    });
+    assert.equal(delListRes.isError, undefined);
+    assert.equal(lists.size, 0);
+    assert.equal(listItems.size, 0);
+    assert.match(delListRes.content[0].text, /205 listitem record\(s\) across 2 batch\(es\)/);
+  } finally {
+    await close();
+  }
+}
+
 async function main() {
     const cases: Array<[string, () => Promise<void>]> = [
     [`registers exactly the expected ${EXPECTED_TOOLS.length} tools`, testExpectedToolSet],
@@ -559,6 +761,7 @@ async function main() {
     ["unfollow-user with user scans listRecords for the rkey", testUnfollowByUserScansForRkey],
     ["delete-post invokes deletePost on agent", testDeletePostInvokesAgent],
     ["DM tools proxy to bsky_chat, order messages chronologically, and send/react/delete", testDmToolsFlow],
+    ["List tools create/populate/remove/delete lists in 200-item chunks and embed native list cards", testListToolsFlow],
   ];
 
   let failed = 0;

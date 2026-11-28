@@ -9,7 +9,13 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Agent } from "@atproto/api";
 import { registerTools, AgentProvider } from "../src/tools.js";
 import { preprocessPosts, formatPostThread } from "../src/llm-preprocessor.js";
-import { convertBskyUrlToAtUri, isValidPostAtUri, normalizePostUri } from "../src/utils.js";
+import {
+  convertBskyUrlToAtUri,
+  detectImageMimeType,
+  isValidPostAtUri,
+  normalizePostUri,
+  parseImageDimensions,
+} from "../src/utils.js";
 
 async function harness(provider: AgentProvider) {
   const server = new McpServer({ name: "regression-test", version: "0.0.0" });
@@ -1036,6 +1042,479 @@ async function testRegressionR7ProfilePronounsAndPostFlightRollback() {
   }
 }
 
+async function testRegressionR8LangsDefaultOverridesValidationAndRollback() {
+  const storedRecords = new Map<string, any>();
+  const deletedUris: string[] = [];
+  let postCounter = 0;
+  let corruptLangsOnIndex: number | null = null;
+  let corruptLangsValue: any = undefined;
+
+  const fakeAgent: any = {
+    did: "did:plc:langtester",
+    post: async (record: any) => {
+      postCounter += 1;
+      const uri = `at://did:plc:langtester/app.bsky.feed.post/lang_${postCounter}`;
+      const saved =
+        corruptLangsOnIndex !== null && postCounter === corruptLangsOnIndex
+          ? { ...record, langs: corruptLangsValue }
+          : structuredClone(record);
+      storedRecords.set(uri, saved);
+      return { uri, cid: `cid_lang_${postCounter}` };
+    },
+    deletePost: async (uri: string) => {
+      deletedUris.push(uri);
+      storedRecords.delete(uri);
+    },
+    com: {
+      atproto: {
+        repo: {
+          getRecord: async ({ repo, collection, rkey }: { repo: string; collection: string; rkey: string }) => {
+            const uri = `at://${repo}/${collection}/${rkey}`;
+            const val = storedRecords.get(uri);
+            return { success: true, data: { uri, cid: "cid-rec", value: val } };
+          },
+        },
+      },
+    },
+  };
+
+  const { client, close } = await harness(() => fakeAgent as Agent);
+  try {
+    // 1. Default create-post sets record.langs = ['en']
+    const defaultPost: any = await client.callTool({
+      name: "create-post",
+      arguments: { text: "Default English language metadata check", embedPreview: false },
+    });
+    assert.equal(defaultPost.isError, undefined, defaultPost.content[0].text);
+    assert.match(defaultPost.content[0].text, /Langs: en/);
+    assert.match(defaultPost.content[0].text, /Post-Flight: PDS record verified/);
+    assert.deepEqual(
+      storedRecords.get("at://did:plc:langtester/app.bsky.feed.post/lang_1")?.langs,
+      ["en"]
+    );
+
+    // 2. Subtag case normalization + case-insensitive deduplication
+    const multiLangPost: any = await client.callTool({
+      name: "create-post",
+      arguments: {
+        text: "Post bilíngue / bilingual check",
+        langs: ["PT-br", "en", "pt-BR"],
+        embedPreview: false,
+      },
+    });
+    assert.equal(multiLangPost.isError, undefined, multiLangPost.content[0].text);
+    assert.match(multiLangPost.content[0].text, /Langs: pt-BR, en/);
+    assert.deepEqual(
+      storedRecords.get("at://did:plc:langtester/app.bsky.feed.post/lang_2")?.langs,
+      ["pt-BR", "en"]
+    );
+
+    // 3. Explicit empty array [] omits record.langs cleanly
+    const optOutPost: any = await client.callTool({
+      name: "create-post",
+      arguments: {
+        text: "Explicit langs opt-out",
+        langs: [],
+        embedPreview: false,
+      },
+    });
+    assert.equal(optOutPost.isError, undefined, optOutPost.content[0].text);
+    assert.match(optOutPost.content[0].text, /Langs: none/);
+    const optOutRec = storedRecords.get("at://did:plc:langtester/app.bsky.feed.post/lang_3");
+    assert.equal("langs" in optOutRec, false, "record.langs should be omitted when langs=[]");
+
+    // 4. create-thread thread-level default + per-post override + per-post opt-out
+    postCounter = 0;
+    storedRecords.clear();
+    const mixedThread: any = await client.callTool({
+      name: "create-thread",
+      arguments: {
+        langs: ["es"],
+        posts: [
+          { text: "Uno (inherits thread langs=['es'])", embedPreview: false },
+          { text: "Deux / Two (overrides with ['zh-hans-cn', 'FR', 'en'])", langs: ["zh-hans-cn", "FR", "en"], embedPreview: false },
+          { text: "Three (opts out with [])", langs: [], embedPreview: false },
+        ],
+      },
+    });
+    assert.equal(mixedThread.isError, undefined, mixedThread.content[0].text);
+    assert.match(mixedThread.content[0].text, /#1 \(.*langs: es, embed: none\)/);
+    assert.match(mixedThread.content[0].text, /#2 \(.*langs: zh-Hans-CN, fr, en, embed: none\)/);
+    assert.match(mixedThread.content[0].text, /#3 \(.*langs: none, embed: none\)/);
+    assert.deepEqual(storedRecords.get("at://did:plc:langtester/app.bsky.feed.post/lang_1")?.langs, ["es"]);
+    assert.deepEqual(storedRecords.get("at://did:plc:langtester/app.bsky.feed.post/lang_2")?.langs, ["zh-Hans-CN", "fr", "en"]);
+    assert.equal("langs" in storedRecords.get("at://did:plc:langtester/app.bsky.feed.post/lang_3"), false);
+
+    // 5. Pre-flight atomic rejection on >3 langs or malformed BCP-47 tags (0 posts published!)
+    postCounter = 0;
+    storedRecords.clear();
+    const invalidInputs: Array<{ label: string; langs: string[]; match: RegExp }> = [
+      { label: ">3 tags", langs: ["en", "es", "fr", "de"], match: /allows at most 3 langs/ },
+      { label: "empty tag", langs: [""], match: /invalid BCP-47 language tag/ },
+      { label: "underscore locale", langs: ["en_US"], match: /invalid BCP-47 language tag/ },
+      { label: "numeric primary", langs: ["123"], match: /invalid BCP-47 language tag/ },
+      { label: "full word english", langs: ["english"], match: /invalid BCP-47 language tag/ },
+      { label: "padded whitespace", langs: [" en "], match: /invalid BCP-47 language tag/ },
+    ];
+    for (const bad of invalidInputs) {
+      const res: any = await client.callTool({
+        name: "create-thread",
+        arguments: {
+          posts: [
+            { text: "Valid post 1", embedPreview: false },
+            { text: `Invalid post 2 (${bad.label})`, langs: bad.langs, embedPreview: false },
+          ],
+        },
+      });
+      assert.equal(res.isError, true, `Expected pre-flight failure for ${bad.label}`);
+      assert.match(res.content[0].text, bad.match);
+      assert.equal(storedRecords.size, 0, `0 posts should be published when ${bad.label} fails pre-flight`);
+    }
+
+    // 6. Post-flight langs mismatch triggers automatic reverse-order rollback
+    postCounter = 0;
+    storedRecords.clear();
+    deletedUris.length = 0;
+    corruptLangsOnIndex = 2;
+    corruptLangsValue = ["de"];
+    const corruptedThread: any = await client.callTool({
+      name: "create-thread",
+      arguments: {
+        posts: [
+          { text: "Post 1 ok", embedPreview: false },
+          { text: "Post 2 langs corrupted on PDS", langs: ["es", "en"], embedPreview: false },
+        ],
+      },
+    });
+    corruptLangsOnIndex = null;
+    assert.equal(corruptedThread.isError, true);
+    assert.match(corruptedThread.content[0].text, /Post-flight langs mismatch/);
+    assert.match(corruptedThread.content[0].text, /Rolled back all 2 published post\(s\) cleanly/);
+    assert.deepEqual(deletedUris, [
+      "at://did:plc:langtester/app.bsky.feed.post/lang_2",
+      "at://did:plc:langtester/app.bsky.feed.post/lang_1",
+    ]);
+    assert.equal(storedRecords.size, 0);
+
+    // 7. Seeded systematic exploration over 120 generated langs inputs
+    const rng = mulberry32(20261112);
+    const validPool = [
+      "en", "EN", "es", "fr", "de", "ja", "pt-br", "pt-BR", "zh-hans-cn",
+      "sr-latn-rs", "es-419", "tlh", "yue", "cmn", "i-klingon", "sgn-be-fr", "x-pirate",
+    ];
+    const invalidPool = ["", " ", "en_US", "pt_BR", "123", "english", "spanish", "none", "en-", "-en", " en"];
+    for (let i = 0; i < 120; i++) {
+      storedRecords.clear();
+      postCounter = 0;
+      const mode = rng();
+      let argLangs: string[] | undefined;
+      let expectValid = true;
+
+      if (mode < 0.15) {
+        argLangs = undefined;
+      } else if (mode < 0.28) {
+        argLangs = [];
+      } else if (mode < 0.72) {
+        const len = 1 + Math.floor(rng() * 3); // 1..3 valid tags
+        argLangs = Array.from({ length: len }, () => validPool[Math.floor(rng() * validPool.length)]);
+      } else if (mode < 0.85) {
+        const len = 4 + Math.floor(rng() * 3); // 4..6 tags -> invalid (>3)
+        argLangs = Array.from({ length: len }, () => validPool[Math.floor(rng() * validPool.length)]);
+        expectValid = false;
+      } else {
+        argLangs = [
+          validPool[Math.floor(rng() * validPool.length)],
+          invalidPool[Math.floor(rng() * invalidPool.length)],
+        ];
+        expectValid = false;
+      }
+
+      const res: any = await client.callTool({
+        name: "create-post",
+        arguments: {
+          text: `Seeded langs case #${i}`,
+          ...(argLangs !== undefined ? { langs: argLangs } : {}),
+          embedPreview: false,
+        },
+      });
+
+      if (!expectValid) {
+        assert.equal(res.isError, true, `Case #${i} (${JSON.stringify(argLangs)}) should fail pre-flight`);
+        assert.equal(storedRecords.size, 0);
+      } else {
+        assert.equal(res.isError, undefined, `Case #${i} (${JSON.stringify(argLangs)}) failed: ${res.content[0].text}`);
+        const saved = storedRecords.get("at://did:plc:langtester/app.bsky.feed.post/lang_1");
+        if (argLangs === undefined) {
+          assert.deepEqual(saved.langs, ["en"]);
+        } else if (argLangs.length === 0) {
+          assert.equal("langs" in saved, false);
+        } else {
+          assert.ok(Array.isArray(saved.langs) && saved.langs.length >= 1 && saved.langs.length <= 3);
+          const lowerSet = new Set(saved.langs.map((t: string) => t.toLowerCase()));
+          assert.equal(lowerSet.size, saved.langs.length, "Stored langs must be case-insensitively deduplicated");
+        }
+      }
+    }
+  } finally {
+    await close();
+  }
+}
+
+async function testRegressionR9ImageAspectRatioDetectionUploadAndPostFlight() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bsky-aspect-test-"));
+  try {
+    // 1. Differential oracle: generate 60+ real PNG, JPEG (baseline, progressive, EXIF rotated),
+    //    GIF, and WebP (VP8 lossy, VP8L lossless, VP8X extended) images via Python Pillow
+    //    and compare parseImageDimensions() against Pillow's exif_transpose().size!
+    const pyGen = `
+import json, os, random, sys
+from PIL import Image, ImageOps
+
+out_dir = sys.argv[1]
+rng = random.Random(20261127)
+manifest = []
+
+def save_case(name, img, fmt, expected_size, save_kwargs=None):
+    p = os.path.join(out_dir, name)
+    img.save(p, format=fmt, **(save_kwargs or {}))
+    with Image.open(p) as check:
+        oracle_w, oracle_h = ImageOps.exif_transpose(check).size
+    assert (oracle_w, oracle_h) == tuple(expected_size), f"Oracle mismatch on {name}: {(oracle_w, oracle_h)} != {expected_size}"
+    manifest.append({"path": p, "width": oracle_w, "height": oracle_h, "fmt": fmt, "name": name})
+
+# Exact real-world Bluesky infographic dimensions from regression
+save_case("card_wide.png", Image.new("RGB", (2040, 1592), (250, 247, 242)), "PNG", (2040, 1592))
+save_case("card_tall.png", Image.new("RGB", (1840, 1902), (250, 247, 242)), "PNG", (1840, 1902))
+
+# EXIF-rotated JPEGs (orientations 1, 3, 6, 8) — 6 & 8 swap displayed width/height!
+for ori in (1, 3, 5, 6, 7, 8):
+    raw_w, raw_h = 320, 180
+    im = Image.new("RGB", (raw_w, raw_h), (40, 80, 160))
+    exif = im.getexif()
+    exif[274] = ori
+    exp = (raw_h, raw_w) if ori in (5, 6, 7, 8) else (raw_w, raw_h)
+    save_case(f"exif_ori_{ori}.jpg", im, "JPEG", exp, {"exif": exif.tobytes(), "quality": 80})
+
+# Progressive JPEG
+save_case("progressive.jpg", Image.new("RGB", (640, 400), (10, 20, 30)), "JPEG", (640, 400), {"progressive": True})
+
+# WebP VP8 (lossy), VP8L (lossless), and VP8X (extended with EXIF chunk)
+save_case("webp_vp8.webp", Image.new("RGB", (513, 289), (120, 60, 30)), "WEBP", (513, 289), {"lossless": False, "quality": 80})
+save_case("webp_vp8l.webp", Image.new("RGB", (333, 777), (30, 120, 60)), "WEBP", (333, 777), {"lossless": True})
+im_x = Image.new("RGBA", (920, 615), (30, 60, 120, 200))
+exif_x = im_x.getexif()
+exif_x[274] = 1
+save_case("webp_vp8x.webp", im_x, "WEBP", (920, 615), {"exif": exif_x.tobytes(), "quality": 80})
+
+# GIF
+save_case("anim_frame.gif", Image.new("P", (480, 270), 3), "GIF", (480, 270))
+
+# Mismatched file extension: PNG bytes saved with .jpg name
+save_case("png_as_jpg.jpg", Image.new("RGB", (222, 111), (99, 99, 99)), "PNG", (222, 111))
+
+# 50 seeded randomized shapes across PNG, JPEG, GIF, WebP
+formats = ["PNG", "JPEG", "GIF", "WEBP_LOSSY", "WEBP_LOSSLESS"]
+for i in range(50):
+    w = rng.randint(1, 2400)
+    h = rng.randint(1, 2400)
+    kind = formats[i % len(formats)]
+    im = Image.new("RGB", (w, h), (i * 5 % 256, 100, 150))
+    if kind == "PNG":
+        save_case(f"rand_{i}.png", im, "PNG", (w, h))
+    elif kind == "JPEG":
+        save_case(f"rand_{i}.jpg", im, "JPEG", (w, h), {"quality": 75})
+    elif kind == "GIF":
+        save_case(f"rand_{i}.gif", im.convert("P"), "GIF", (w, h))
+    elif kind == "WEBP_LOSSY":
+        save_case(f"rand_{i}_l.webp", im, "WEBP", (w, h), {"lossless": False})
+    else:
+        save_case(f"rand_{i}_ll.webp", im, "WEBP", (w, h), {"lossless": True})
+
+print(json.dumps(manifest))
+`;
+    const pyRes = spawnSync("python3", ["-c", pyGen, tmpDir], {
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    assert.equal(pyRes.status, 0, `Pillow fixture generator failed:\n${pyRes.stderr}`);
+    const manifest: Array<{ path: string; width: number; height: number; fmt: string; name: string }> =
+      JSON.parse(pyRes.stdout);
+    assert.ok(manifest.length >= 60, `Expected >= 60 generated fixtures, got ${manifest.length}`);
+
+    for (const item of manifest) {
+      const bytes = fs.readFileSync(item.path);
+      const parsed = parseImageDimensions(bytes);
+      assert.deepEqual(
+        parsed,
+        { width: item.width, height: item.height },
+        `parseImageDimensions mismatch for ${item.name} (${item.fmt})`
+      );
+    }
+
+    // Magic-byte MIME sniffing beats wrong file extension
+    const pngAsJpg = path.join(tmpDir, "png_as_jpg.jpg");
+    assert.equal(detectImageMimeType(pngAsJpg, fs.readFileSync(pngAsJpg)), "image/png");
+
+    // 2. Malformed/truncated buffers safely return null without throwing
+    const badBuffers = [
+      Buffer.alloc(0),
+      Buffer.from("89504e470d0a1a0a", "hex"), // truncated 8-byte PNG signature
+      Buffer.from("89504e470d0a1a0a0000000d494844520000000000000000", "hex"), // 0x0 PNG
+      Buffer.from("ffd8ffe00010", "hex"), // truncated JPEG
+      Buffer.from("52494646100000005745425056503820", "hex"), // truncated WebP VP8
+      Buffer.from("GIF89a\x00\x00\x00\x00", "binary"), // 0x0 GIF
+      Buffer.from("not an image at all"),
+    ];
+    for (const bad of badBuffers) {
+      assert.equal(parseImageDimensions(bad), null, "Malformed buffer must return null");
+    }
+
+    // 3. End-to-end MCP tool flow: create-post & create-thread attach aspectRatio & enforce post-flight
+    const storedRecords = new Map<string, any>();
+    const uploadedEncodings: string[] = [];
+    const deletedUris: string[] = [];
+    let postCounter = 0;
+    let stripAspectOnPostIndex: number | null = null;
+
+    const fakeAgent: any = {
+      did: "did:plc:aspecttester",
+      uploadBlob: async (_bytes: Buffer, opts: { encoding: string }) => {
+        uploadedEncodings.push(opts.encoding);
+        return {
+          success: true,
+          data: {
+            blob: {
+              $type: "blob",
+              ref: { $link: `bafkreiaspect_${uploadedEncodings.length}` },
+              mimeType: opts.encoding,
+              size: _bytes.length,
+            },
+          },
+        };
+      },
+      app: {
+        bsky: {
+          feed: {
+            getPosts: async ({ uris }: { uris: string[] }) => ({
+              success: true,
+              data: {
+                posts: uris.map((u) => makePostView({ uri: u, cid: "cid-q", text: "Quoted post" })),
+              },
+            }),
+          },
+        },
+      },
+      post: async (record: any) => {
+        postCounter += 1;
+        const uri = `at://did:plc:aspecttester/app.bsky.feed.post/asp_${postCounter}`;
+        const saved = structuredClone(record);
+        if (stripAspectOnPostIndex !== null && postCounter === stripAspectOnPostIndex) {
+          const imgs = saved.embed?.media?.images ?? saved.embed?.images;
+          if (Array.isArray(imgs) && imgs[0]) {
+            delete imgs[0].aspectRatio;
+          }
+        }
+        storedRecords.set(uri, saved);
+        return { uri, cid: `cid_asp_${postCounter}` };
+      },
+      deletePost: async (uri: string) => {
+        deletedUris.push(uri);
+        storedRecords.delete(uri);
+      },
+      com: {
+        atproto: {
+          repo: {
+            getRecord: async ({ repo, collection, rkey }: { repo: string; collection: string; rkey: string }) => {
+              const uri = `at://${repo}/${collection}/${rkey}`;
+              return { success: true, data: { uri, cid: "cid-rec", value: storedRecords.get(uri) } };
+            },
+          },
+        },
+      },
+    };
+
+    const { client, close } = await harness(() => fakeAgent as Agent);
+    try {
+      // 3a. create-post with wide PNG (2040x1592) + EXIF-rotated portrait JPEG (180x320)
+      const cardWidePath = path.join(tmpDir, "card_wide.png");
+      const exifRot6Path = path.join(tmpDir, "exif_ori_6.jpg");
+      const postRes: any = await client.callTool({
+        name: "create-post",
+        arguments: {
+          text: "Infographic + rotated photo",
+          imagePaths: [cardWidePath, exifRot6Path],
+          imageAlts: ["Wide card", "Portrait photo"],
+          embedPreview: false,
+        },
+      });
+      assert.equal(postRes.isError, undefined, postRes.content[0].text);
+      assert.match(postRes.content[0].text, /Embed: images \(2: 2040x1592, 180x320\)/);
+      assert.match(postRes.content[0].text, /Post-Flight: PDS record verified/);
+      const savedPost = storedRecords.get("at://did:plc:aspecttester/app.bsky.feed.post/asp_1");
+      assert.deepEqual(savedPost.embed.images[0].aspectRatio, { width: 2040, height: 1592 });
+      assert.deepEqual(savedPost.embed.images[1].aspectRatio, { width: 180, height: 320 });
+
+      // 3b. create-thread with quote + WebP VP8X (recordWithMedia)
+      postCounter = 0;
+      storedRecords.clear();
+      const webpPath = path.join(tmpDir, "webp_vp8x.webp");
+      const threadRes: any = await client.callTool({
+        name: "create-thread",
+        arguments: {
+          posts: [
+            { text: "1/2 Opener", embedPreview: false },
+            {
+              text: "2/2 Quote + WebP card",
+              quoteUri: "at://did:plc:quoted/app.bsky.feed.post/q1",
+              imagePaths: [webpPath],
+              imageAlts: ["WebP card"],
+              embedPreview: false,
+            },
+          ],
+        },
+      });
+      assert.equal(threadRes.isError, undefined, threadRes.content[0].text);
+      assert.match(threadRes.content[0].text, /Post-Flight: PASS \(2\/2 PDS records verified\)/);
+      assert.match(threadRes.content[0].text, /1 image\(s\): 920x615/);
+      const savedThreadPost2 = storedRecords.get("at://did:plc:aspecttester/app.bsky.feed.post/asp_2");
+      assert.deepEqual(savedThreadPost2.embed.media.images[0].aspectRatio, { width: 920, height: 615 });
+
+      // 3c. Post-flight aspectRatio stripped on PDS -> error + full thread rollback
+      postCounter = 0;
+      storedRecords.clear();
+      deletedUris.length = 0;
+      stripAspectOnPostIndex = 2;
+      const failThread: any = await client.callTool({
+        name: "create-thread",
+        arguments: {
+          posts: [
+            { text: "1/2 Good opener", embedPreview: false },
+            {
+              text: "2/2 Stripped aspectRatio on PDS",
+              imagePaths: [cardWidePath],
+              imageAlts: ["Card"],
+              embedPreview: false,
+            },
+          ],
+        },
+      });
+      stripAspectOnPostIndex = null;
+      assert.equal(failThread.isError, true);
+      assert.match(failThread.content[0].text, /Post-flight embed aspectRatio mismatch.*expected 2040x1592, got none/);
+      assert.match(failThread.content[0].text, /Rolled back all 2 published post\(s\) cleanly/);
+      assert.deepEqual(deletedUris, [
+        "at://did:plc:aspecttester/app.bsky.feed.post/asp_2",
+        "at://did:plc:aspecttester/app.bsky.feed.post/asp_1",
+      ]);
+      assert.equal(storedRecords.size, 0);
+    } finally {
+      await close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const suites: Array<[string, () => Promise<void>]> = [
     ["R1: deep orphaned replies & multi-sibling nested XML slice regression", testRegressionR1DeepOrphanedRepliesAndMultiSiblingXml],
@@ -1045,6 +1524,8 @@ async function main() {
     ["R5: create-post & create-thread grapheme count, fail-closed quoteUri, and atomic pre-flight", testRegressionR5CreatePostAndCreateThreadContracts],
     ["R6: did:web:, did:plc: web URLs, and like/unlike/repost/unrepost validation", testRegressionR6LikeUnlikeRepostUnrepostAndUrlVariants],
     ["R7: get-profile pronouns/pinnedPost & create-post/create-thread PDS post-flight verification and rollback", testRegressionR7ProfilePronounsAndPostFlightRollback],
+    ["R8: create-post & create-thread langs default ['en'], overrides, BCP-47 validation,rollback & 120-case seeded fuzzing", testRegressionR8LangsDefaultOverridesValidationAndRollback],
+    ["R9: image aspectRatio auto-detection (PNG/JPEG+EXIF/GIF/WebP), Pillow oracle, upload & post-flight rollback", testRegressionR9ImageAspectRatioDetectionUploadAndPostFlight],
     ["Systematic seeded exploration (150 feed graphs + 80 thread trees + XML oracle)", runSystematicPropertyExploration],
   ];
 
